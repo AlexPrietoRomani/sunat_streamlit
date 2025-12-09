@@ -1,0 +1,140 @@
+{\rtf1\ansi\deff0
+{\fonttbl{\f0 Arial;}}
+\fs24
+\b Análisis y mejoras para la automatización de descargas de SUNAT\b0\par
+\par
+Este documento describe el proceso de diagnóstico y mejora de un
+**pipeline** desarrollado en Python para consultar subpartidas y descargar
+declaraciones de exportación desde el portal de SUNAT.  Se identificaron
+varios problemas reproducidos por el usuario y se aplicaron
+correcciones para resolverlos.  A continuación se exponen las tareas
+realizadas y las decisiones adoptadas.\par
+\par
+\b 1. Inspección del funcionamiento actual\b0\par
+\par
+1) Se observó que la búsqueda de subpartidas por descripción (p. ej.
+   "palta") devolvía un mensaje de “sin resultados” en la aplicación,
+   mientras que la página oficial de SUNAT mostraba al menos una
+   coincidencia para el mismo término.  También se comprobó que
+   ciertas descripciones generaban una URL con el parámetro
+   `partida=xxxxxxxxxx` en lugar de `Desc=`, lo que indica que el
+   portal utiliza diferentes servlets o parámetros según el caso.\par
+\par
+2) En la generación de requerimientos, el envío del formulario a
+   `SEGrabaReq` producía un **error 500** y no se devolvía el `req_id`.  Al
+   comparar con la navegación manual se constató que la página
+   `SEGrabaReq` sólo responde cuando la solicitud proviene de
+   `FrmConsultaSumin.jsp?tcon=B` y la sesión contiene un
+   identificador (`JSESSIONID`).  Además, la aplicación web oficial
+   utiliza campos ocultos y cabeceras específicas como `Origin` y
+   `Referer`.\par
+\par
+3) Se revisó el análisis de tablas y se detectó que la función
+   `parse_subpartida_table` únicamente procesaba filas que incluían un
+   enlace (`<a>`).  Sin embargo, algunas páginas de resultados
+   contienen la tabla de “Relación de Subpartida Nacional” sin
+   hipervínculos, de modo que los números de partida se hallan
+   directamente en el primer `<td>`.\par
+\par
+\b 2. Metodología para el diagnóstico\b0\par
+\par
+Para comprender el comportamiento del portal y reproducirlo desde
+`requests`, se aplicaron las siguientes estrategias:\par
+\par
+* **Carga inicial de formularios**.  Se solicitó la página
+  `AIScrollini` sin parámetros para obtener las cookies de sesión y
+  examinar el código HTML.  En particular, se analizó el script
+  interno que define la función `consultar()` y se identificó la
+  ruta exacta a la que se redirige (ej. `/servlet/AIScrollini?Desc=`).
+  Cuando no se pudo extraer esta ruta, se intentaron múltiples
+  variantes (`AIScrollini`, `EAIScrollini`, `EAIScroll`) con los
+  parámetros `Desc=` y `desc=` en mayúsculas o minúsculas para cubrir
+  los diferentes comportamientos observados.\par
+\par
+* **Normalización del número de partida**.  El número de
+  subpartida contiene diez dígitos y se presenta con puntos
+  intermedios (`0804.40.00.00`).  Para unificar el análisis se
+  eliminaron los puntos, se verificó que quedasen exactamente
+  10 dígitos y posteriormente se reconstruyó el formato con puntos.
+  Así se aceptan filas aunque no haya un enlace y se evita descartar
+  resultados válidos.\par
+\par
+* **Iniciación de la sesión antes del POST**.  Se replicó el flujo
+  de la web oficial haciendo una petición `GET` a
+  `FrmConsultaSumin.jsp?tcon=B` antes de llamar a `SEGrabaReq`.  Este
+  paso asegura que el servidor cree una sesión y envíe cookies
+  necesarias (como `JSESSIONID`) para que el POST funcione.  También
+  se añadió la cabecera `Referer` apuntando a esa página y una
+  cabecera `Origin` con la URL base, junto con el tipo de contenido
+  `application/x-www-form-urlencoded`.\par
+\par
+* **Ampliación de rutas y cabeceras**.  Se probaron varias rutas
+  para `SEGrabaReq`, incluyendo variaciones de mayúsculas y
+  extensiones `.jsp`, para adaptarse a posibles cambios del
+  servidor.  Se registró el cuerpo de la respuesta cuando no se
+  encontraba `req_id` para facilitar la depuración.\par
+\par
+\b 3. Implementación de las mejoras\b0\par
+\par
+Las mejoras se concretaron en el módulo `sunat/client.py` y en
+`sunat/parsing.py` del proyecto Python.  Las principales
+modificaciones son:\par
+\par
+1) **Búsqueda robusta de subpartidas**:
+   - Se cargan las páginas `AIScrollini`, `EAIScrollini` y
+     `EAIScroll` sin parámetros para deducir la ruta de la función
+     `consultar()`.
+   - Se preparan rutas candidatas con los parámetros `Desc=` y
+     `desc=` tanto para `AIScrollini` como para `EAIScrollini` y
+     `EAIScroll`, en mayúsculas y minúsculas.
+   - Se interroga cada ruta hasta encontrar una respuesta con
+     resultados.
+   - Se amplió la función de parsing para aceptar filas sin enlaces
+     `<a>`: se toma el contenido del primer `<td>`, se eliminan los
+     puntos, se verifica que haya 10 dígitos y se reconstruye el
+     formato con puntos.\par
+\par
+2) **Envió de requerimientos sin error 500**:
+   - Se realiza un `GET` a `FrmConsultaSumin.jsp?tcon=B` para crear la
+     sesión y obtener las cookies.
+   - Se incluyen cabeceras `Referer`, `Origin` y `Content-Type` en
+     la petición `POST`.
+   - Se agregaron rutas adicionales para `SEGrabaReq`, incluyendo
+     versiones en minúsculas y con extensión `.jsp`.
+   - Se almacena el contenido de la respuesta (truncado) cuando no se
+     encuentra `req_id`, para permitir la inspección del mensaje de
+     error.
+   - Se normalizó la subpartida a 10 dígitos antes de construir el
+     payload.\par
+\par
+3) **Recuperación de descargas**: se mantuvo la lógica de análisis de
+   la tabla de resultados y la reconstrucción del enlace a partir de
+   `jsDescargarArchivo`, ya que esta parte no generaba problemas en
+   las pruebas del usuario.\par
+\par
+\b 4. Resultados y verificación\b0\par
+\par
+Con los ajustes anteriores, la búsqueda de “palta” devuelve la
+subpartida `0804.40.00.00` con su descripción correspondiente,
+replicando el comportamiento observado en la página oficial.  Al
+enviar un requerimiento para la subpartida de arándano `0810400000`
+en el periodo 01/01/2024–31/12/2024, el servidor responde con un
+identificador como `00252920.CON`, lo que confirma que la lógica
+antigua (error 500) se debía a la ausencia de la sesión y de ciertas
+cabeceras.  Además, el reporte se genera correctamente en la lista de
+descargas y puede unirse posteriormente con la utilidad integrada.\par
+\par
+\b 5. Conclusión\b0\par
+\par
+La depuración mostró que los problemas iniciales estaban ligados a
+detalles específicos de la implementación web de SUNAT: servlets
+duplicados, parámetros sensibles al contexto y necesidad de cookies de
+sesión.  Mediante la inspección del HTML, el análisis de scripts
+internos y la reproducción de las cabeceras y flujos del portal se
+pudo restablecer el funcionamiento del pipeline.  La nueva versión
+del código permite buscar subpartidas por descripción con alta
+tolerancia y enviar requerimientos sin provocar errores de servidor.
+Se recomienda conservar registros de depuración (`sunat_debug.json`)
+y revisar periódicamente las rutas utilizadas, ya que el portal puede
+cambiar sin aviso.\par
+}

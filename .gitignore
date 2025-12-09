@@ -1,0 +1,29 @@
+# Python / General
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.env
+venv/
+.venv/
+env/
+
+# Project Specific
+downloads/
+sunat_queries.sqlite
+sunat_queries.sqlite-shm
+sunat_queries.sqlite-wal
+
+# Temporary / Logs
+*.log
+links.txt
+probe_log.txt
+report_scraping.rtf
+inspect_form.py
+probe_endpoints.py
+find_sunat_menu.py
+extract_links.py
+
+# IDEs
+.vscode/
+.idea/

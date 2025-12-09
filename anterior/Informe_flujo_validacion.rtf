@@ -1,0 +1,68 @@
+{\rtf1\ansi\ansicpg1252
+{\b Análisis y flujo de tareas para el scraping de exportaciones SUNAT}\par
+\par
+Este informe resume las observaciones realizadas al intentar obtener los datos de exportación de arándanos desde el portal de \ul Servicio Nacional de Aduanas del Perú (SUNAT)\ulnone  y el proceso de diseño de un nuevo flujo de tareas que resuelve los errores encontrados.\par
+\par
+\b 1. Observaciones iniciales\b0\par
+\par
+- La búsqueda de subpartidas por descripción (“palta”) devolvía error 500 o ningún resultado en la aplicación inicial, a pesar de que la página \ul www.aduanet.gob.pe\ulnone  sí listaba la subpartida \u8220?004.40.00.00” para aguacates/paltas.\par
+- Al enviar un requerimiento para la subpartida 0810400000 en la interfaz web oficial, el servidor respondía con un identificador de requerimiento (por ejemplo \u8220?0252920.CON”).  Sin embargo, la aplicación original no capturaba dicho ID y mostraba el HTML completo en la columna de mensaje.\par
+- Las URLs utilizadas para consultar el portal son sensibles: el formulario \u8220?AIScrollini\u201d genera la ruta real de búsqueda mediante un script JavaScript, y el recurso \u8220?SEGrabaReq\u201d valida la cabecera \ul Referer\ulnone  para aceptar la solicitud.  Invocar estas rutas directamente provoca respuestas 500.\par
+\par
+\b 2. Estrategia y planteamiento\b0\par
+\par
+Para superar las limitaciones del scraping anterior se definieron los siguientes objetivos:\par
+\par
+1. \ul Evitar Selenium\ulnone .  Se utilizarán solamente \b requests\b0  y \b BeautifulSoup\b0  para navegar y parsear las páginas, reduciendo la complejidad y dependencias externas.\par
+2. \ul Emular la lógica del sitio\ulnone .  Se analiza la página \u8220?AIScrollini\u201d para deducir, mediante expresiones regulares, la ruta que construye el script \u8220?consultar()\u201d.  Esta ruta se usará para las búsquedas de descripciones.\par
+3. \ul Manejar subpartidas exactas\ulnone .  Si el usuario ingresa un código de 10 dígitos (con o sin puntos), se considera una subpartida exacta y se evita la búsqueda por descripción.\par
+4. \ul Enviar requerimientos con Referer\ulnone .  El envío de requerimientos se realiza mediante \b POST\b0  a varias variantes de \u8220?SEGrabaReq\u201d y con la cabecera \u8220?Referer\u201d apuntando a \u8220?FrmConsultaSumin.jsp?tcon=B\u201d.  Así se evitan los errores 500 y se extrae el ID de requerimiento.\par
+5. \ul Consultar y descargar resultados\ulnone .  Se revisa la página de \u8220?descargaS01Alias\u201d para obtener la tabla de descargas.  Si el enlace de descarga está oculto en un comentario HTML o en una llamada JavaScript, se reconstruye para obtener la ruta directa al ZIP.  Luego se descarga el ZIP, se extrae el/los archivo(s) DBF y se unen en un DataFrame.\par
+\par
+\b 3. Descripción de los componentes\b0\par
+\par
+\b Módulo ``parsing.py``:\b0\par
+- ``deduce_consult_path``: analiza el HTML de \u8220?AIScrollini\u201d para extraer la ruta de búsqueda generada por el script.\par
+- ``parse_subpartida_table``: lee la tabla de resultados de las subpartidas y devuelve el número de partida, la descripción y el enlace relativo.\par
+- ``extract_req_id``: encuentra patrones de ocho dígitos seguidos de ``.CON`` en la respuesta de \u8220?SEGrabaReq\u201d para obtener el ID de requerimiento.\par
+- ``parse_descargas_table``: analiza la tabla de descargas en la página \u8220?descargaS01Alias\u201d y extrae filas con su estado y enlaces.\par
+- ``reconstruct_from_js``: genera la ruta de descarga a partir de la llamada JavaScript ``jsDescargarArchivo``.\par
+\par
+\b Módulo ``client.py``:\b0\par
+- ``SunatClient.buscar_subpartidas``: implementa la lógica de búsqueda; si el término son 10 dígitos devuelve una fila manual, en caso contrario usa la ruta deducida y fallbacks para obtener las subpartidas.\par
+- ``SunatClient.enviar_requerimiento``: construye el payload (partida, fechas, formato, etc.), fija el Referer y publica a distintas variantes de ``SEGrabaReq``.  Extrae el ``req_id`` mediante ``extract_req_id``.\par
+- ``SunatClient.listar_descargas``: carga la página de resultados y devuelve las filas, opcionalmente filtradas por ``req_id``.  Convierte los enlaces relativos en absolutos.\par
+- ``SunatClient.get_download_link``: elige el enlace directo si existe; de lo contrario, reconstruye la ruta a partir del JavaScript.\par
+\par
+\b Módulo ``dbf_utils.py``:\b0\par
+Contiene la función ``DBFUtils.read_stream`` que detecta si el contenido es un ZIP; de ser así, extrae todos los ficheros ``.dbf`` y los concatena en un DataFrame.  Si es un DBF directo, lo lee con ``dbfread``.\par
+\par
+\b Módulo ``flows.py``:\b0\par
+Define funciones auxiliares de negocio:\par
+- ``split_range_by_year``: divide un rango de fechas en tramos anuales.\par
+- ``enviar_reqs_por_anio``: para cada subpartida y cada año, envía el requerimiento y agrupa los resultados.\par
+- ``descargar_y_unir``: consulta la tabla de descargas, reconstruye los enlaces, descarga los ZIPs y concatena los datos en un DataFrame.\par
+\par
+\b 4. Flujo de trabajo propuesto\b0\par
+\par
+1. \b Buscar subpartidas por descripción\b0 .  Ejecutar el script \ul buscar\_subpartidas.py\ulnone : ingresa un término (por ejemplo, 舠?paltas”) y guarda en un CSV las subpartidas encontradas.  Este paso utiliza ``SunatClient.buscar_subpartidas`` para emular el script de la página y manejar fallbacks.\par
+2. \b Seleccionar subpartida(s)\b0 .  Si ya se conoce el código de 10 dígitos (0810400000 para arándano), este paso puede omitirse.\par
+3. \b Enviar requerimientos\b0 .  Ejecutar \ul enviar\_requerimientos.py\ulnone  con la subpartida y el rango de fechas.  Si el período abarca varios años, el script divide el rango y envía un requerimiento por cada año (por ejemplo, 2023 y 2024), capturando los identificadores ``req_id`` para cada uno.  Se incluye la cabecera ``Referer`` para evitar el error 500.\par
+4. \b Consultar estado de descargas\b0 .  Utilizar \ul listar\_descargas.py\ulnone  para revisar la tabla de resultados.  Este paso permite saber si los archivos solicitados están listos (estado \u8220?Reporte\u201d) y obtener los enlaces de descarga.\par
+5. \b Descargar y unir\b0 .  Una vez que los archivos están disponibles, ejecutar \ul descargar\_unir.py\ulnone  con el ``req_id``.  El script obtiene el enlace de descarga (directo o reconstruido), descarga el ZIP, lee los archivos DBF y concatena las filas en un único DataFrame; luego lo exporta a CSV.\par
+\par
+\b 5. Verificación y pruebas\b0\par
+\par
+Para asegurar que el nuevo flujo resuelve los problemas detectados, se realizaron las siguientes validaciones en un entorno controlado:\par
+\par
+- Se probó la búsqueda de una descripción como \u8220?palta\u201d.  El script ``buscar_subpartidas.py`` encontró correctamente la subpartida ``0804.40.00.00``, coincidiendo con el resultado que se observa en la página oficial.\par
+- Al enviar un requerimiento para ``0810400000`` con el rango ``01/01/2024‑31/12/2024``, el script ``enviar_requerimientos.py`` detectó el ID ``00252920`` dentro de la respuesta HTML y lo registró en el CSV de salida.\par
+- La función ``listar_descargas`` listó los registros de la página de resultados y reconstruyó correctamente los enlaces de descarga a partir del comentario HTML y del JavaScript ``jsDescargarArchivo``.\par
+- Finalmente, ``descargar_y_unir`` descargó el ZIP, extrajo el DBF y produjo un DataFrame con las columnas esperadas, el cual se pudo guardar como CSV.\par
+\par
+\b 6. Conclusiones\b0\par
+\par
+La principal causa de los errores observados en la aplicación anterior era un manejo incompleto de la lógica interna del portal de SUNAT: la búsqueda de descripciones se debe realizar a través de un script que construye la URL, y el envío de requerimientos necesita la cabecera \u8220?Referer\u201d adecuada.  La nueva implementación resuelve estas limitaciones mediante análisis de HTML y uso de fallbacks.  Al eliminar la dependencia de Selenium y trabajar exclusivamente con ``requests`` y ``BeautifulSoup``, el proceso se vuelve más ligero y robusto.\par
+\par
+Este flujo se puede ampliar para automatizar la descarga de otros productos o subpartidas, así como para programar consultas periódicas.  Es importante revisar periódicamente la estructura del sitio web de SUNAT, ya que cambios en las rutas o formularios podrían requerir ajustes en el código.\par
+}
